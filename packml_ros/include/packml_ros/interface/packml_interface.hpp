@@ -822,6 +822,9 @@ class PackmlManagerInterface
   std::deque<QueuedCommand> command_queue_;
   bool command_worker_stopping_{false};
   std::thread command_worker_;
+  // Qt acknowledges CLEAR before the state callback replaces ABORTED with CLEARING.
+  std::atomic<bool> clear_in_flight_{false};
+  std::mutex heartbeat_processing_mutex_;
   rclcpp::Service<packml_msgs::srv::AllStatus>::SharedPtr status_server_;
 
   rclcpp::Publisher<packml_msgs::msg::Status>::SharedPtr status_pub_;
@@ -884,6 +887,7 @@ class PackmlManagerInterface
   /// reopens (see init()). Lets a consumer of Alarm::stop_event_id group
   /// everything that happened during one stop and find the first
   /// (earliest-timestamp) fault that caused it.
+  std::mutex alarm_mutex_;
   uint64_t next_stop_event_id_{1};
   uint64_t active_stop_event_id_{0};
 
@@ -977,7 +981,13 @@ protected:
   /// closures, hence atomic.
   std::shared_ptr<std::atomic<uint64_t>> state_fanout_round_ =
     std::make_shared<std::atomic<uint64_t>>(0);
+  std::mutex aborted_entry_mutex_;
   std::mutex status_publish_mutex_;  // see publish_status()
+
+  void finish_clear_in_flight()
+  {
+    clear_in_flight_.store(false, std::memory_order_release);
+  }
 
   /// DESTRUCTION ORDER IS LOAD-BEARING: sm_ must stay the LAST declared data member
   /// of this class. Members are destroyed in reverse declaration order, and
@@ -1734,6 +1744,31 @@ std::shared_ptr<packml_msgs::srv::ModeChange::Request> req,
     }
   }
 
+  bool health_bypass_active() const
+  {
+    return manual_mode_allows_health_bypass_ && health_bypass_mode_ >= 0 &&
+           static_cast<int64_t>(current_mode.load()) == health_bypass_mode_;
+  }
+
+  bool begin_clear()
+  {
+    std::lock_guard<std::mutex> lock(aborted_entry_mutex_);
+    if (clear_in_flight_.load() || current_state.load() != packml_sm::State::ABORTED) {
+      return false;
+    }
+    clear_in_flight_.store(true);
+    return true;
+  }
+
+  static packml_msgs::srv::StateChange::Response invalid_transition(const std::string & reason)
+  {
+    packml_msgs::srv::StateChange::Response response;
+    response.success = false;
+    response.error_code = response.INVALID_TRANSITION_REQUEST;
+    response.message = reason;
+    return response;
+  }
+
   /// Evaluate one command against the state machine and build its response. Runs on the command
   /// worker thread, never on a ROS executor thread.
   ///
@@ -1755,33 +1790,54 @@ std::shared_ptr<packml_msgs::srv::ModeChange::Request> req,
       return response;
     }
 
+    // Read the flag first; on_state_changed releases it after storing the new state.
+    const bool clearing_started = clear_in_flight_.load(std::memory_order_acquire);
+    const auto state = current_state.load(std::memory_order_acquire);
+
+    // Refuse RESET during CLEARING or STOPPING so Qt cannot queue it behind completion
+    // into STOPPED and bypass the STOPPED health and fan-out gates.
+    if (command == packml_sm::TransitionCmd::RESET &&
+        (state == packml_sm::State::CLEARING || state == packml_sm::State::STOPPING))
+    {
+      return invalid_transition(
+        state == packml_sm::State::STOPPING
+          ? "RESET refused during STOPPING"
+          : "RESET refused during CLEARING");
+    }
+    if (clearing_started && (command == packml_sm::TransitionCmd::CLEAR ||
+        command == packml_sm::TransitionCmd::RESET))
+    {
+      return invalid_transition("CLEAR already in progress");
+    }
+
     // Health gate: block RESET from STOPPED if any required Equipment Module
     // is unhealthy or has timed out.
     if (command == packml_sm::TransitionCmd::RESET &&
-        current_state.load() == packml_sm::State::STOPPED)
+        state == packml_sm::State::STOPPED)
     {
-      // Bypass ERROR only in an explicitly-configured manual/maintenance mode with
-      // bypass enabled (params manual_mode_allows_health_bypass + manual_mode).
-      // TIMEOUT / never-seen are never bypassable.
-      const bool manual = manual_mode_allows_health_bypass_ &&
-                          health_bypass_mode_ >= 0 &&
-                          static_cast<int64_t>(current_mode.load()) == health_bypass_mode_;
+      const bool manual = health_bypass_active();
       if (!health_monitor_->can_transition_from_stopped(manual)) {
         error_message = "Health gate blocked: required Equipment Module(s) not healthy ["
                         + health_monitor_->gate_block_summary(manual)
                         + "]. All required nodes must send a healthy heartbeat "
                           "before RESET is allowed.";
         RCLCPP_WARN(rclcpp::get_logger("packml_ros"), "%s", error_message.c_str());
-        res->success = false;
-        res->error_code = res->INVALID_TRANSITION_REQUEST;
-        res->message = error_message;
-        return response;
+        return invalid_transition(error_message);
       }
+    }
+
+    const bool starts_clear = command == packml_sm::TransitionCmd::CLEAR &&
+      state == packml_sm::State::ABORTED;
+    if (starts_clear && !begin_clear()) {
+      return invalid_transition("CLEAR requires ABORTED with no CLEAR already in progress");
     }
 
     auto change_result = sm_->changeState(command);
 
     if (!change_result.has_value()) {
+      if (starts_clear) {
+        clear_in_flight_.store(false, std::memory_order_release);
+      }
       res->success = false;
       res->error_code = res->INVALID_TRANSITION_REQUEST;
       res->message = change_result.error();
@@ -1928,6 +1984,7 @@ std::shared_ptr<packml_msgs::srv::ModeChange::Request> req,
   /// catalog's description ahead of the node's own free-text message.
   void on_alarm_event(const AlarmEvent & ev)
   {
+    std::lock_guard<std::mutex> lock(alarm_mutex_);
     if (!alarm_pub_) {
       return;
     }
@@ -2323,6 +2380,7 @@ protected:
                 "clamping; its liveness timeout stays bounded (check the node's config)",
                 req_node.c_str(), msg->heartbeat_interval_ms, startup_interval_ms);
             }
+            std::lock_guard<std::mutex> lock(heartbeat_processing_mutex_);
             const auto res = health_monitor_->on_heartbeat(*msg);
             if (res == HealthMonitor::HeartbeatResult::DROPPED_STALE) {
               RCLCPP_ERROR_THROTTLE(rclcpp::get_logger("packml_ros"), *node_->get_clock(), 5000,
@@ -2511,16 +2569,10 @@ protected:
       [this]() {
         health_monitor_->check_timeouts();
         check_fanout_deadlines();
-        // Close out the current stop episode once the health gate reopens (see
-        // Alarm::stop_event_id and on_alarm_event()) — mirrors the bypass
-        // computation in on_change_state().
-        if (active_stop_event_id_ != 0) {
-          const bool manual = manual_mode_allows_health_bypass_ &&
-                              health_bypass_mode_ >= 0 &&
-                              static_cast<int64_t>(current_mode.load()) == health_bypass_mode_;
-          if (health_monitor_->can_transition_from_stopped(manual)) {
-            active_stop_event_id_ = 0;
-          }
+        // Health callbacks can publish alarms. Query the gate outside the alarm lock.
+        if (health_monitor_->can_transition_from_stopped(health_bypass_active())) {
+          std::lock_guard<std::mutex> lock(alarm_mutex_);
+          active_stop_event_id_ = 0;
         }
         // Startup readiness: log (throttled) which required nodes are still unseen,
         // so a misconfigured/missing node name is visible rather than a silent block.
