@@ -171,12 +171,18 @@ public:
     sm->on_state_changed = [this](packml_sm::State value, QString name) {
       RCLCPP_INFO_STREAM(rclcpp::get_logger("packml_ros"), "State changed to: " << name.toStdString() << "(" << value << ")");
 
+      // Guard ABORTED entry against a racing CLEAR while the state change is in flight.
+      std::unique_lock<std::mutex> aborted_entry(aborted_entry_mutex_, std::defer_lock);
+      if (value == packml_sm::State::ABORTED) {
+        aborted_entry.lock();
+      }
+
       // The state machine already changed state and IS the source of truth, so the
       // manager's view and the latched status update immediately and unconditionally.
       // Blocking the Qt thread here to wait for every Equipment Module to acknowledge
       // would, on any failure, skip the update entirely — leaving current_state stale
       // and the status topic silent about a transition that has already happened.
-      current_state.store(value);
+      current_state.store(value, std::memory_order_release);
 
       // When the machine returns to STOPPED (e.g. operator CLEAR), re-arm the health
       // timeout check so still-silent required Equipment Modules immediately trigger
@@ -198,6 +204,7 @@ public:
       fanout_state_transition(value);
 
       publish_status();
+      finish_clear_in_flight();
     };
 
     init(node, sm);

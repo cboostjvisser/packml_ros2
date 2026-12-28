@@ -175,6 +175,7 @@ if(BUILD_TESTING)
   ament_add_gtest(${PROJECT_NAME}_tests
     test/test_main.cpp
     test/test_manager_state_transitions.cpp
+    test/test_stopped_reset_guards.cpp
     test/test_manager_mode_changes.cpp
     test/test_manager_status_publication.cpp
     test/test_manager_client_fanout.cpp
